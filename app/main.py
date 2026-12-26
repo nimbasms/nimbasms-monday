@@ -2,13 +2,26 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.config import get_settings
 from app.routers import credentials, health, lifecycle, messages, oauth, send, workflows
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    settings = get_settings()
+    missing = settings.missing_secrets()
+    if missing and not settings.dev_mode:
+        raise RuntimeError(f"Secrets monday manquants : {', '.join(missing)}")
+    yield
+
 
 app = FastAPI(
     title="Nimba SMS pour monday.com",
@@ -16,6 +29,7 @@ app = FastAPI(
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
+    lifespan=lifespan,
 )
 
 # Les vues de l'app tournent dans une iframe servie par un sous-domaine monday.

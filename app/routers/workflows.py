@@ -132,7 +132,7 @@ async def send_sms(
             {
                 "board_id": str(board_id) if board_id else None,
                 "item_id": str(item_id) if item_id else None,
-                "recipients": recipients,
+                "recipient_count": len(recipients),
                 "sender_name": sender_name,
                 "status": "sent",
                 "dlr_column_id": _first(fields, "dlrColumnId", "statusColumnId"),

@@ -20,9 +20,9 @@ Construite pour : **app publique marketplace**, **infrastructure monday workflow
 | Liste des expediteurs | endpoint maison appele par le navigateur | Remote Options URL cote serveur + endpoint vue |
 | Erreurs d'action | 500 silencieux, rejoue 30 min par monday | severity codes, echec permanent vs temporaire |
 | Rapports de livraison | echo du payload recu | statut persiste, puis reporte sur l'element via OAuth |
-| Desinstallation | aucune purge | webhook de cycle de vie, effacement des donnees du compte |
+| Desinstallation | aucune purge | webhook de cycle de vie, effacement des donnees du compte et des envois suivis |
 | En-tetes de securite | absents | HSTS, nosniff, referrer-policy |
-| Tests | aucun | 27 tests |
+| Tests | aucun | 45 tests |
 
 ---
 
@@ -119,6 +119,8 @@ mapps code:push -a <APP_ID>     # les variables ne prennent effet qu'apres redep
 En runtime Python, une variable d'environnement n'est chargee qu'au demarrage :
 tout changement impose un redeploiement.
 
+Sans `MONDAY_SIGNING_SECRET` et `MONDAY_CLIENT_SECRET`, l'app refuse de demarrer.
+
 ### 3. Deployer le frontend
 
 Renseignez d'abord l'URL du backend dans `frontend/config.js`, puis :
@@ -133,6 +135,13 @@ mapps code:push --client-side -d frontend -a <APP_ID>
 curl https://<backend>/health          # {"status":"ok"}
 mapps code:logs -i <APP_VERSION_ID>
 ```
+
+### 5. Rapports de livraison
+
+Un administrateur monday copie l'URL affichee dans la vue de connexion du compte
+et l'enregistre comme webhook dans son tableau de bord Nimba SMS. Cette URL
+contient un jeton propre au compte : la traiter comme un secret. Elle change si
+`MONDAY_CLIENT_SECRET` est renouvele. L'ancienne route `/nimba/dlr` n'existe plus.
 
 ### Lancer en local
 
@@ -150,7 +159,7 @@ n'existe que dans le conteneur deploye.
 
 ## Limites connues
 
-1. **Retour de statut sur le board.** Implemente. `/nimba/dlr` classe le
+1. **Retour de statut sur le board.** Implemente. Le webhook classe le
    statut puis ecrit « Livre » / « Echec » / « En cours » sur l'element, a
    condition que le compte ait autorise l'app en OAuth et que le bloc ait
    renseigne `dlrColumnId`. Sans autorisation OAuth, le statut reste consultable
@@ -163,7 +172,9 @@ n'existe que dans le conteneur deploye.
    `sender_name`) sont repris de la version precedente du depot. A confirmer
    contre la documentation Nimba en vigueur, notamment le nom du champ de
    callback pour les DLR.
-6. **Envoi manuel limite a 500 destinataires** par requete. Au-dela il faut
+6. **Suivi borne.** Les 500 derniers envois de chaque compte sont suivis, sans
+   les numeros des destinataires. Au-dela, les plus anciens sont effaces.
+7. **Envoi manuel limite a 500 destinataires** par requete. Au-dela il faut
    passer par la file de monday code (`QueueApi`) pour ne pas depasser le
    timeout d'une minute.
 
@@ -177,6 +188,8 @@ n'existe que dans le conteneur deploye.
 - [ ] Scopes OAuth reduits au strict necessaire
 - [ ] Scan de securite : `mapps code:report`, plus le scan Burp de la revue
 - [ ] Test sur board reel : recette activee, desactivee, app desinstallee
+- [ ] Jeton de cycle de vie reel controle : il doit porter `accountId` et aucun
+      champ de session, sinon la purge est refusee et journalisee
 
 ### Legal et listing
 

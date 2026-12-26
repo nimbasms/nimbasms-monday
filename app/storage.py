@@ -8,6 +8,10 @@ from app.config import get_settings
 _CREDENTIALS_PREFIX = "nimba_credentials"
 _MESSAGE_PREFIX = "nimba_message"
 _TOKEN_PREFIX = "monday_access_token"
+_INDEX_PREFIX = "nimba_message_index"
+MAX_TRACKED_MESSAGES = 500
+
+_index_lock = asyncio.Lock()
 
 
 class _InMemoryBackend:
@@ -108,7 +112,18 @@ async def delete_credentials(account_id: int) -> None:
 
 
 async def record_message(account_id: int, message_id: str, data: dict[str, Any]) -> None:
-    await _run(_get_backend().put, f"{_MESSAGE_PREFIX}:{account_id}:{message_id}", data)
+    backend = _get_backend()
+    key = f"{_MESSAGE_PREFIX}:{account_id}:{message_id}"
+    index_key = f"{_INDEX_PREFIX}:{account_id}"
+    async with _index_lock:
+        # Secure storage cannot list keys, so purging needs an explicit index.
+        tracked = await _run(backend.get, index_key) or []
+        if key not in tracked:
+            tracked = [*tracked, key]
+            for expired in tracked[:-MAX_TRACKED_MESSAGES]:
+                await _run(backend.delete, expired)
+            await _run(backend.put, index_key, tracked[-MAX_TRACKED_MESSAGES:])
+    await _run(backend.put, key, data)
 
 
 async def get_message(account_id: int, message_id: str) -> dict[str, Any] | None:
@@ -138,3 +153,8 @@ async def purge_account(account_id: int) -> None:
     backend = _get_backend()
     await _run(backend.delete, f"{_CREDENTIALS_PREFIX}:{account_id}")
     await _run(backend.delete, f"{_TOKEN_PREFIX}:{account_id}")
+    async with _index_lock:
+        index_key = f"{_INDEX_PREFIX}:{account_id}"
+        for key in await _run(backend.get, index_key) or []:
+            await _run(backend.delete, key)
+        await _run(backend.delete, index_key)

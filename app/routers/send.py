@@ -78,7 +78,7 @@ async def send_now(
             {
                 "board_id": payload.board_id,
                 "item_id": None,
-                "recipients": recipients,
+                "recipient_count": len(recipients),
                 "sender_name": sender_name,
                 "status": "sent",
             },

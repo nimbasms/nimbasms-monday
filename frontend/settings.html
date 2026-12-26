@@ -5,7 +5,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Nimba SMS — connexion du compte</title>
     <link rel="stylesheet" href="./style.css" />
-    <script src="https://cdn.jsdelivr.net/npm/monday-sdk-js/dist/main.js"></script>
+    <script
+      src="https://cdn.jsdelivr.net/npm/monday-sdk-js@0.5.9/dist/main.js"
+      integrity="sha384-IlMAEWiol5JZwjdTScOSuAj2OnZ5u177Tu9Q0i5A7mtvw9Gra67JN2P1BNMUf8VW"
+      crossorigin="anonymous"
+    ></script>
     <script src="./config.js"></script>
     <script src="./api.js"></script>
   </head>
@@ -21,6 +25,10 @@
       <section id="connected" class="notice hidden">
         <h2>Compte connecte</h2>
         <p id="connectedDetail">Les envois de SMS sont actifs sur ce compte.</p>
+        <label id="webhookField" class="field hidden">
+          <span>URL de webhook a renseigner dans Nimba SMS</span>
+          <input id="webhookInput" type="text" readonly />
+        </label>
       </section>
 
       <div id="form">
@@ -67,6 +75,8 @@
         var statusLine = document.getElementById("status");
         var connected = document.getElementById("connected");
         var connectedDetail = document.getElementById("connectedDetail");
+        var webhookField = document.getElementById("webhookField");
+        var webhookInput = document.getElementById("webhookInput");
 
         function setStatus(text, tone) {
           statusLine.textContent = text || "";
@@ -82,6 +92,10 @@
             connectedDetail.textContent = names.length
               ? "Expediteurs disponibles : " + names.join(", ") + "."
               : "Aucun expediteur valide n'est encore declare sur ce compte Nimba SMS.";
+            webhookField.classList.toggle("hidden", !state.webhook_path);
+            webhookInput.value = state.webhook_path
+              ? window.NIMBA_BACKEND_URL.replace(/\/$/, "") + state.webhook_path
+              : "";
             if (state.default_sender) senderInput.value = state.default_sender;
           } else {
             connected.classList.add("hidden");

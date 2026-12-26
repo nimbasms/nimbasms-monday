@@ -4,7 +4,12 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from app import storage
-from app.security import SessionContext, require_account, verify_session_token
+from app.security import (
+    SessionContext,
+    delivery_token,
+    require_account,
+    verify_session_token,
+)
 from app.services.nimba import NimbaClient, NimbaError
 
 router = APIRouter(prefix="/api/credentials", tags=["credentials"])
@@ -20,6 +25,13 @@ class CredentialsStatus(BaseModel):
     configured: bool
     default_sender: str = ""
     sender_names: list[str] = []
+    webhook_path: str | None = None
+
+
+def _webhook_path(context: SessionContext, account_id: int) -> str | None:
+    if not context.is_admin:
+        return None
+    return f"/nimba/dlr/{account_id}/{delivery_token(account_id)}"
 
 
 @router.get("", response_model=CredentialsStatus)
@@ -40,6 +52,7 @@ async def read_status(
         configured=True,
         default_sender=credentials.get("default_sender", ""),
         sender_names=names,
+        webhook_path=_webhook_path(context, account_id),
     )
 
 
@@ -77,7 +90,12 @@ async def save(
     await storage.save_credentials(
         account_id, payload.sid.strip(), payload.secret.strip(), default_sender
     )
-    return CredentialsStatus(configured=True, default_sender=default_sender, sender_names=names)
+    return CredentialsStatus(
+        configured=True,
+        default_sender=default_sender,
+        sender_names=names,
+        webhook_path=_webhook_path(context, account_id),
+    )
 
 
 @router.delete("", status_code=204, response_class=Response)

@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import secrets
-
 import jwt
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from app import storage
 from app.config import get_settings
-from app.services.monday_oauth import OAuthError, exchange_code
+from app.security import decode_with_secret
+from app.services.monday_oauth import OAuthError, authorize_url, exchange_code
 
 router = APIRouter(prefix="/oauth", tags=["oauth"])
 
@@ -29,18 +28,11 @@ async def install(token: str = Query(...)) -> RedirectResponse:
     """
     settings = get_settings()
     try:
-        jwt.decode(
-            token,
-            settings.monday_signing_secret,
-            algorithms=["HS256"],
-            options={"verify_aud": False},
-        )
+        decode_with_secret(token, settings.monday_signing_secret)
     except jwt.InvalidTokenError as exc:
         raise HTTPException(status_code=401, detail="Jeton d'installation invalide.") from exc
 
-    from app.services.monday_oauth import authorize_url
-
-    return RedirectResponse(authorize_url(state=token or secrets.token_urlsafe(16)))
+    return RedirectResponse(authorize_url(state=token))
 
 
 @router.get("/callback")
@@ -55,12 +47,7 @@ async def callback(code: str = Query(...), state: str = Query("")) -> HTMLRespon
     account_id = None
     if state:
         try:
-            claims = jwt.decode(
-                state,
-                settings.monday_signing_secret,
-                algorithms=["HS256"],
-                options={"verify_aud": False},
-            )
+            claims = decode_with_secret(state, settings.monday_signing_secret)
             account_id = claims.get("accountId") or claims.get("account_id")
         except jwt.InvalidTokenError as exc:
             raise HTTPException(status_code=401, detail="Etat OAuth invalide.") from exc

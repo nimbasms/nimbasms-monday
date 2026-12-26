@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     default_country_code: str = "224"
     dev_mode: bool = False
 
+    def missing_secrets(self) -> list[str]:
+        required = ("monday_signing_secret", "monday_client_secret")
+        return [name.upper() for name in required if not getattr(self, name).strip()]
+
 
 @lru_cache
 def get_settings() -> Settings:

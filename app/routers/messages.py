@@ -6,14 +6,20 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app import storage
-from app.security import SessionContext, require_account, verify_session_token
+from app.security import (
+    SessionContext,
+    require_account,
+    verify_delivery_token,
+    verify_session_token,
+)
 from app.services.monday_api import MondayApiError, MondayClient
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["messages"])
 
-DELIVERED = {"delivered", "delivrd", "success", "sent_ok"}
-FAILED = {"failed", "undeliv", "undelivered", "rejected", "expired"}
+DELIVERED = {"delivered", "delivrd", "success", "sent_ok", "received", "read"}
+FAILED = {"failed", "failure", "undeliv", "undelivered", "rejected", "expired"}
+STATUS_LENGTH = 40
 
 
 def _classify(status: str) -> str:
@@ -25,14 +31,16 @@ def _classify(status: str) -> str:
     return "pending"
 
 
-@router.post("/nimba/dlr")
-async def delivery_report(request: Request) -> dict[str, str]:
-    """Rapport de livraison Nimba SMS.
+@router.get("/nimba/dlr/{account_id}/{token}")
+async def delivery_probe(_: int = Depends(verify_delivery_token)) -> dict[str, str]:
+    # Nimba SMS checks that the URL answers before saving it.
+    return {"status": "ok"}
 
-    Le statut est persiste, puis reporte sur l'element du board quand le compte
-    a autorise l'app en OAuth. Le shortLivedToken de l'envoi d'origine a expire
-    depuis longtemps : seul un access token de compte permet cette ecriture.
-    """
+
+@router.post("/nimba/dlr/{account_id}/{token}")
+async def delivery_report(
+    request: Request, account_id: int = Depends(verify_delivery_token)
+) -> dict[str, str]:
     try:
         payload: Any = await request.json()
     except ValueError:
@@ -42,16 +50,13 @@ async def delivery_report(request: Request) -> dict[str, str]:
         raise HTTPException(status_code=400, detail="Corps JSON inattendu.")
 
     message_id = payload.get("messageid") or payload.get("message_id") or payload.get("id")
-    account_id = payload.get("account_id")
-    raw_status = payload.get("status") or payload.get("state")
-
-    if not message_id or not account_id:
+    raw_status = str(payload.get("status") or payload.get("state") or "")[:STATUS_LENGTH]
+    record = await storage.get_message(account_id, str(message_id)) if message_id else None
+    if not record:
         return {"status": "ignored"}
 
-    account_id = int(account_id)
-    record = await storage.get_message(account_id, str(message_id)) or {}
     outcome = _classify(raw_status)
-    record.update({"status": outcome, "raw_status": raw_status, "dlr": payload})
+    record.update({"status": outcome, "raw_status": raw_status})
     await storage.record_message(account_id, str(message_id), record)
 
     written = await _report_to_board(account_id, record, outcome)

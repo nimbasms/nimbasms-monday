@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import logging
 from dataclasses import dataclass
 
 import jwt
@@ -8,6 +11,9 @@ from fastapi import Header, HTTPException, Request
 from app.config import get_settings
 
 ALGORITHMS = ["HS256"]
+SESSION_CLAIMS = frozenset({"is_admin", "is_view_only", "is_guest", "user_kind"})
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -133,3 +139,41 @@ def require_account(context: SessionContext) -> int:
     if not context.account_id:
         raise HTTPException(status_code=401, detail="Compte monday introuvable dans la session.")
     return int(context.account_id)
+
+
+def decode_with_secret(token: str, secret: str) -> dict:
+    # PyJWT verifies a token signed with an empty key when the secret is empty.
+    if not secret.strip():
+        raise HTTPException(status_code=500, detail="Secret monday non configure sur le serveur.")
+    return _decode(_strip_bearer(token), secret, audience=None)
+
+
+def verify_lifecycle_token(authorization: str | None = Header(None)) -> int:
+    if not authorization:
+        raise HTTPException(status_code=401, detail="En-tete Authorization manquant.")
+    try:
+        claims = decode_with_secret(authorization, get_settings().monday_client_secret)
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(status_code=401, detail="Jeton de cycle de vie invalide.") from exc
+
+    data = claims.get("dat") if isinstance(claims.get("dat"), dict) else claims
+    account_id = data.get("accountId") or data.get("account_id")
+    # Browser session tokens share the Client Secret but must never purge data.
+    if SESSION_CLAIMS & data.keys() or not account_id:
+        logger.warning("Jeton de cycle de vie refuse, champs recus : %s", sorted(data))
+        raise HTTPException(status_code=401, detail="Jeton de cycle de vie invalide.")
+    return int(account_id)
+
+
+def delivery_token(account_id: int) -> str:
+    secret = get_settings().monday_client_secret
+    if not secret.strip():
+        raise HTTPException(status_code=500, detail="Secret monday non configure sur le serveur.")
+    message = f"nimba-dlr:{account_id}".encode()
+    return hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+
+
+def verify_delivery_token(account_id: int, token: str) -> int:
+    if not hmac.compare_digest(token.encode(), delivery_token(account_id).encode()):
+        raise HTTPException(status_code=404, detail="Webhook inconnu.")
+    return account_id

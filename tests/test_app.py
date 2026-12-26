@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
 import os
 
 os.environ.setdefault("DEV_MODE", "true")
@@ -11,8 +16,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import storage
+from app.config import get_settings
 from app.main import app
 from app.phone import normalize_msisdn, normalize_recipients
+from app.security import delivery_token
 from app.services.nimba import extract_message_ids, normalize_sender_names
 
 SIGNING_SECRET = "signing-secret-for-tests"
@@ -285,36 +292,69 @@ def test_manual_send_rejects_view_only_user(client):
 # --- rapports de livraison et cycle de vie --------------------------------
 
 
+def lifecycle_token(secret=CLIENT_SECRET, **claims):
+    return jwt.encode({"accountId": ACCOUNT_ID, "exp": 9999999999} | claims, secret, algorithm="HS256")
+
+
+def uninstall(client, token, account_id=ACCOUNT_ID):
+    return client.post(
+        "/monday/lifecycle",
+        json={"type": "uninstall", "data": {"account_id": account_id}},
+        headers={"Authorization": token},
+    )
+
+
+def store_message(message_id, **data):
+    asyncio.run(storage.record_message(ACCOUNT_ID, message_id, {"status": "sent"} | data))
+
+
+def dlr_url(account_id=ACCOUNT_ID, token=None):
+    return f"/nimba/dlr/{account_id}/{token or delivery_token(ACCOUNT_ID)}"
+
+
 def test_dlr_ignores_payload_without_identifiers(client):
-    response = client.post("/nimba/dlr", json={"status": "DELIVRD"})
+    response = client.post(dlr_url(), json={"status": "received"})
     assert response.json()["status"] == "ignored"
 
 
-def test_dlr_records_status_without_oauth_token(client):
-    storage._get_backend().put(
-        f"nimba_message:{ACCOUNT_ID}:msg-1",
-        {"board_id": "1", "item_id": "2", "dlr_column_id": "status", "status": "sent"},
-    )
-    response = client.post(
-        "/nimba/dlr",
-        json={"messageid": "msg-1", "account_id": ACCOUNT_ID, "status": "DELIVRD"},
-    )
-    body = response.json()
-    assert body["status"] == "recorded"
-    assert body["board_updated"] == "no"  # pas de token OAuth pour ce compte
+def test_dlr_probe_answers_only_with_valid_token(client):
+    assert client.get(dlr_url()).status_code == 200
+    assert client.get(dlr_url(token="0" * 64)).status_code == 404
 
-    stored = storage._get_backend().get(f"nimba_message:{ACCOUNT_ID}:msg-1")
+
+@pytest.mark.parametrize(
+    "url", ["/nimba/dlr", dlr_url(token="0" * 64), dlr_url(token="é"), dlr_url(account_id=42)]
+)
+def test_dlr_rejects_forged_url(client, url):
+    store_message("msg-1")
+    response = client.post(url, json={"messageid": "msg-1", "status": "failed"})
+    assert response.status_code == 404
+    assert asyncio.run(storage.get_message(ACCOUNT_ID, "msg-1"))["status"] == "sent"
+
+
+def test_dlr_never_creates_unknown_message(client):
+    response = client.post(dlr_url(), json={"messageid": "ghost", "status": "received"})
+    assert response.json()["status"] == "ignored"
+    assert asyncio.run(storage.get_message(ACCOUNT_ID, "ghost")) is None
+
+
+def test_dlr_records_status_without_contact(client):
+    store_message("msg-1", board_id="1", item_id="2", dlr_column_id="status")
+    response = client.post(
+        dlr_url(),
+        json={"messageid": "msg-1", "contact": "+224622000000", "status": "received"},
+    )
+    assert response.json() == {"status": "recorded", "board_updated": "no"}
+    stored = asyncio.run(storage.get_message(ACCOUNT_ID, "msg-1"))
     assert stored["status"] == "delivered"
+    assert "622000000" not in str(stored)
 
 
 def test_dlr_writes_back_to_board_when_authorized(client, monkeypatch):
     storage._get_backend().put(
         f"monday_access_token:{ACCOUNT_ID}", {"access_token": "oauth-token"}
     )
-    storage._get_backend().put(
-        f"nimba_message:{ACCOUNT_ID}:msg-2",
-        {"board_id": "10", "item_id": "20", "dlr_column_id": "statut", "status": "sent"},
-    )
+    store_message("msg-2", board_id="10", item_id="20", dlr_column_id="statut")
     captured = {}
 
     async def fake_set_status(self, board_id, item_id, column_id, label):
@@ -322,40 +362,109 @@ def test_dlr_writes_back_to_board_when_authorized(client, monkeypatch):
 
     monkeypatch.setattr("app.services.monday_api.MondayClient.set_status", fake_set_status)
 
-    response = client.post(
-        "/nimba/dlr",
-        json={"messageid": "msg-2", "account_id": ACCOUNT_ID, "status": "UNDELIV"},
-    )
+    response = client.post(dlr_url(), json={"messageid": "msg-2", "status": "failed"})
     assert response.json()["board_updated"] == "yes"
     assert captured["label"] == "Echec"
     assert captured["column_id"] == "statut"
 
 
-def test_lifecycle_purges_account_on_uninstall(client):
-    storage._get_backend().put(
-        f"nimba_credentials:{ACCOUNT_ID}", {"sid": "s", "secret": "x", "default_sender": ""}
-    )
-    storage._get_backend().put(f"monday_access_token:{ACCOUNT_ID}", {"access_token": "t"})
+def test_lifecycle_purges_everything_on_uninstall(client):
+    backend = storage._get_backend()
+    backend.put(f"nimba_credentials:{ACCOUNT_ID}", {"sid": "s", "secret": "x"})
+    backend.put(f"monday_access_token:{ACCOUNT_ID}", {"access_token": "t"})
+    backend.put("nimba_credentials:42", {"sid": "other", "secret": "y"})
+    store_message("msg-1")
 
-    token = jwt.encode({"exp": 9999999999}, CLIENT_SECRET, algorithm="HS256")
+    assert uninstall(client, lifecycle_token()).json()["status"] == "purged"
+    assert list(backend._data) == ["nimba_credentials:42"]
+
+
+def test_lifecycle_rejects_other_account(client):
+    storage._get_backend().put("nimba_credentials:42", {"sid": "s", "secret": "x"})
+    assert uninstall(client, lifecycle_token(), account_id=42).status_code == 403
+    assert storage._get_backend().get("nimba_credentials:42")
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        session_token(),
+        session_token(is_admin=False),
+        lifecycle_token(secret=SIGNING_SECRET),
+        lifecycle_token(accountId=None),
+        lifecycle_token(exp=1),
+    ],
+)
+def test_lifecycle_rejects_untrusted_token(client, token):
+    assert uninstall(client, token).status_code == 401
+
+
+def test_lifecycle_requires_token_and_json(client):
+    assert client.post("/monday/lifecycle", json={}).status_code == 401
     response = client.post(
-        "/monday/lifecycle",
-        json={"type": "uninstall", "data": {"account_id": ACCOUNT_ID}},
-        headers={"Authorization": token},
+        "/monday/lifecycle", content="{", headers={"Authorization": lifecycle_token()}
     )
-    assert response.json()["status"] == "purged"
-    assert storage._get_backend().get(f"nimba_credentials:{ACCOUNT_ID}") is None
-    assert storage._get_backend().get(f"monday_access_token:{ACCOUNT_ID}") is None
+    assert response.status_code == 400
 
 
-def test_lifecycle_rejects_signing_secret(client):
-    forged = jwt.encode({"exp": 9999999999}, SIGNING_SECRET, algorithm="HS256")
-    response = client.post(
-        "/monday/lifecycle",
-        json={"type": "uninstall", "data": {"account_id": ACCOUNT_ID}},
-        headers={"Authorization": forged},
-    )
-    assert response.status_code == 401
+def test_tracked_messages_are_bounded(monkeypatch):
+    monkeypatch.setattr(storage, "MAX_TRACKED_MESSAGES", 2)
+    for number in range(3):
+        store_message(f"m{number}")
+    assert asyncio.run(storage.get_message(ACCOUNT_ID, "m0")) is None
+    assert asyncio.run(storage.get_message(ACCOUNT_ID, "m2"))
+
+
+# --- secrets absents ------------------------------------------------------
+
+
+@pytest.fixture
+def no_secrets(monkeypatch):
+    monkeypatch.setattr(get_settings(), "monday_client_secret", "")
+    monkeypatch.setattr(get_settings(), "monday_signing_secret", "")
+
+
+def forged_with_empty_key():
+    parts = [{"alg": "HS256", "typ": "JWT"}, {"accountId": ACCOUNT_ID, "exp": 9999999999}]
+    encoded = [base64.urlsafe_b64encode(json.dumps(p).encode()).rstrip(b"=") for p in parts]
+    signature = hmac.new(b"", b".".join(encoded), hashlib.sha256).digest()
+    return b".".join([*encoded, base64.urlsafe_b64encode(signature).rstrip(b"=")]).decode()
+
+
+def test_empty_secret_never_authenticates(client, no_secrets):
+    forged = forged_with_empty_key()
+    assert uninstall(client, forged).status_code == 500
+    assert client.get("/oauth/install", params={"token": forged}).status_code == 500
+    response = client.get("/oauth/callback", params={"code": "c", "state": forged})
+    assert response.status_code == 500
+    assert client.get(dlr_url(token="x")).status_code == 500
+
+
+def test_startup_fails_without_secrets(no_secrets, monkeypatch):
+    monkeypatch.setattr(get_settings(), "dev_mode", False)
+    with pytest.raises(RuntimeError, match="MONDAY_CLIENT_SECRET"):
+        with TestClient(app):
+            pass
+
+
+def test_startup_succeeds_with_secrets(monkeypatch):
+    monkeypatch.setattr(get_settings(), "dev_mode", False)
+    with TestClient(app) as started:
+        assert started.get("/health").status_code == 200
+
+
+# --- url de webhook -------------------------------------------------------
+
+
+@pytest.mark.parametrize("is_admin", [True, False])
+def test_webhook_path_is_admin_only(client, monkeypatch, is_admin):
+    async def fake_names(self):
+        return ["NIMBA"]
+
+    monkeypatch.setattr("app.services.nimba.NimbaClient.list_sender_names", fake_names)
+    storage._get_backend().put(f"nimba_credentials:{ACCOUNT_ID}", {"sid": "s", "secret": "x"})
+    response = client.get("/api/credentials", headers={"Authorization": session_token(is_admin)})
+    assert response.json()["webhook_path"] == (dlr_url() if is_admin else None)
 
 
 def test_security_headers_present(client):
